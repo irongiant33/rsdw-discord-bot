@@ -14,8 +14,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
-GUILD_ID = int(os.environ["GUILD_ID"])
-STATUS_CHANNEL_ID = int(os.environ["STATUS_CHANNEL_ID"])
+GUILD_IDS = [
+    int(gid.strip())
+    for gid in os.environ.get("GUILD_ID", "").split(",")
+    if gid.strip()
+]
+STATUS_CHANNEL_IDS = [
+    int(cid.strip())
+    for cid in os.environ.get("STATUS_CHANNEL_ID", "").split(",")
+    if cid.strip()
+]
 ADMIN_USER_IDS = {
     int(uid.strip())
     for uid in os.environ.get("ADMIN_USER_IDS", "").split(",")
@@ -117,18 +125,29 @@ class RSDWBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
-        self.status_message_id: Optional[int] = None
+        self.status_message_ids: dict[int, int] = {}
         self.last_snapshot: Optional[tuple[str, Optional[str], bool]] = None
         self.last_debian_alert_key: Optional[tuple[str, str, bool]] = None
         self.last_steam_alert_build: Optional[str] = None
         self.pending_update_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
-        guild = discord.Object(id=GUILD_ID)
-        self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
+        for gid in GUILD_IDS:
+            guild = discord.Object(id=gid)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
         self.status_loop.start()
         self.update_poll_loop.start()
+
+    async def broadcast(self, content: str) -> None:
+        for cid in STATUS_CHANNEL_IDS:
+            channel = self.get_channel(cid)
+            if channel is None:
+                continue
+            try:
+                await channel.send(content)
+            except discord.DiscordException:
+                continue
 
     @tasks.loop(seconds=STATUS_POLL_SECONDS)
     async def status_loop(self) -> None:
@@ -142,21 +161,28 @@ class RSDWBot(commands.Bot):
             return
         self.last_snapshot = snapshot
 
-        channel = self.get_channel(STATUS_CHANNEL_ID)
-        if channel is None:
-            return
-
         embed = build_status_embed()
-        if self.status_message_id:
-            try:
-                msg = await channel.fetch_message(self.status_message_id)
-                await msg.edit(embed=embed)
-                return
-            except discord.NotFound:
-                self.status_message_id = None
+        for cid in STATUS_CHANNEL_IDS:
+            channel = self.get_channel(cid)
+            if channel is None:
+                continue
 
-        msg = await channel.send(embed=embed)
-        self.status_message_id = msg.id
+            msg_id = self.status_message_ids.get(cid)
+            if msg_id:
+                try:
+                    msg = await channel.fetch_message(msg_id)
+                    await msg.edit(embed=embed)
+                    continue
+                except discord.NotFound:
+                    self.status_message_ids.pop(cid, None)
+                except discord.DiscordException:
+                    continue
+
+            try:
+                msg = await channel.send(embed=embed)
+                self.status_message_ids[cid] = msg.id
+            except discord.DiscordException:
+                continue
 
     @status_loop.before_loop
     async def before_status_loop(self) -> None:
@@ -164,10 +190,6 @@ class RSDWBot(commands.Bot):
 
     @tasks.loop(seconds=UPDATE_POLL_SECONDS)
     async def update_poll_loop(self) -> None:
-        channel = self.get_channel(STATUS_CHANNEL_ID)
-        if channel is None:
-            return
-
         # 1. Check Debian OS update status
         deb = read_json_state(DEBIAN_STATE_PATH)
         if deb:
@@ -181,11 +203,11 @@ class RSDWBot(commands.Bot):
                 self.last_debian_alert_key = key
                 prefix = admin_ping_prefix()
                 if status == "failed":
-                    await channel.send(
+                    await self.broadcast(
                         f"{prefix}Debian OS update **failed** at `{ts}`. Check `/var/log/unattended-upgrades/`."
                     )
                 elif reboot_req:
-                    await channel.send(
+                    await self.broadcast(
                         f"{prefix}Debian OS updates installed at `{ts}` and a **reboot is required**. Use `/schedule-reboot <minutes>` when ready."
                     )
 
@@ -197,7 +219,7 @@ class RSDWBot(commands.Bot):
             if latest and latest != self.last_steam_alert_build:
                 self.last_steam_alert_build = latest
                 prefix = admin_ping_prefix()
-                await channel.send(
+                await self.broadcast(
                     f"{prefix}SteamCMD update available for Dragonwilds (`{installed}` -> `{latest}`). Use `/schedule-update <minutes>` to announce and apply."
                 )
 
@@ -206,27 +228,23 @@ class RSDWBot(commands.Bot):
         await self.wait_until_ready()
 
     async def run_scheduled_update(self, minutes: int) -> None:
-        channel = self.get_channel(STATUS_CHANNEL_ID)
         try:
-            if channel:
-                await channel.send(
-                    f"Maintenance notice: RuneScape: Dragonwilds will restart for a server update in **{minutes}** minute(s)."
-                )
+            await self.broadcast(
+                f"Maintenance notice: RuneScape: Dragonwilds will restart for a server update in **{minutes}** minute(s)."
+            )
 
             if minutes > 1:
                 await asyncio.sleep((minutes - 1) * 60)
-                if channel:
-                    await channel.send(
-                        "Reminder: RuneScape: Dragonwilds server update starts in **1 minute**."
-                    )
+                await self.broadcast(
+                    "Reminder: RuneScape: Dragonwilds server update starts in **1 minute**."
+                )
                 await asyncio.sleep(60)
             else:
                 await asyncio.sleep(minutes * 60)
 
-            if channel:
-                await channel.send(
-                    "Starting backup & SteamCMD update now. Server will briefly go offline."
-                )
+            await self.broadcast(
+                "Starting backup & SteamCMD update now. Server will briefly go offline."
+            )
 
             res = await asyncio.to_thread(
                 subprocess.run,
@@ -246,20 +264,18 @@ class RSDWBot(commands.Bot):
             )
             self.last_snapshot = None
 
-            if channel:
-                if res.returncode == 0:
-                    join_code = get_log_value(JOIN_CODE_RE) or "Pending / check /joincode"
-                    await channel.send(
-                        f"Update complete! Server is back online. Current Join Code: `{join_code}`"
-                    )
-                else:
-                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                    await channel.send(
-                        f"{admin_ping_prefix()}Server update **failed**: `{err[:500]}`"
-                    )
+            if res.returncode == 0:
+                join_code = get_log_value(JOIN_CODE_RE) or "Pending / check /joincode"
+                await self.broadcast(
+                    f"Update complete! Server is back online. Current Join Code: `{join_code}`"
+                )
+            else:
+                err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                await self.broadcast(
+                    f"{admin_ping_prefix()}Server update **failed**: `{err[:500]}`"
+                )
         except asyncio.CancelledError:
-            if channel:
-                await channel.send("Scheduled server update was **cancelled**.")
+            await self.broadcast("Scheduled server update was **cancelled**.")
             raise
         finally:
             self.pending_update_task = None
@@ -368,11 +384,9 @@ async def cmd_schedule_reboot(
         timeout=15,
     )
     if res.returncode == 0:
-        channel = bot.get_channel(STATUS_CHANNEL_ID)
-        if channel:
-            await channel.send(
-                f"Maintenance notice: The server VM will reboot for Debian OS updates in **{minutes}** minute(s)."
-            )
+        await bot.broadcast(
+            f"Maintenance notice: The server VM will reboot for Debian OS updates in **{minutes}** minute(s)."
+        )
         await interaction.followup.send(
             f"VM reboot scheduled in **{minutes}** minute(s).", ephemeral=True
         )

@@ -1,0 +1,18 @@
+[Unit]
+Description=RSDW Custom Discord Bot
+After=network-online.target dragonwilds.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runescape
+Group=runescape
+WorkingDirectory=/opt/dragonwilds/rsdw-discord-bot
+EnvironmentFile=/opt/dragonwilds/rsdw-discord-bot/.env
+ExecStart=/opt/dragonwilds/rsdw-discord-bot/.venv/bin/python /opt/dragonwilds/rsdw-discord-bot/bot.py
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
